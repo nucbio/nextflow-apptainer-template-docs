@@ -1,0 +1,90 @@
+---
+title: "Releases"
+subtitle: "One version number for code and software"
+engine: markdown
+---
+
+## One version
+
+There is exactly one version number: `manifest.version` in `nextflow.config`.
+
+| Carrier | Example |
+|---|---|
+| `manifest.version` | `0.2.0` |
+| git tag | `v0.2.0` |
+| image file | `containers/nf1_v0.2.0.sif` |
+| image label | `nf1.version: 0.2.0` |
+| run log | `nf1 v0.2.0 \| software: apptainer:…` |
+| website footer | `nf1 v0.2.0 · run 20261127_191615` |
+| settings snapshot | `run: {pipeline: 0.2.0, software: …}` |
+
+A tag therefore identifies code **and** software together.
+
+## `release.sh`
+
+```bash
+./release.sh -m "fix plot labels"                    # patch: 0.1.0 -> 0.1.1, commit, push
+./release.sh -m "new module" --minor                 # 0.1.1 -> 0.2.0
+./release.sh -m "breaking settings change" --major   # 0.2.0 -> 1.0.0
+./release.sh -m "first release" --release            # + build image, tag, GitHub release
+./release.sh -m "..." --release --upload             # + attach the .sif (< 2 GiB)
+./release.sh -m "..." --release --engine singularity
+```
+
+Preconditions: on branch `main`, local `main` not behind `origin/main`, the new tag
+does not exist yet. Without a remote `origin` it commits (and tags) locally and says so.
+
+### What `--release` does
+
+```{mermaid}
+flowchart TD
+  A[bump manifest.version] --> B[containers/build.sh]
+  B -- fails --> X[restore old version<br/>commit nothing]
+  B -- ok --> C[params.container := containers/nf1_vX.Y.Z.sif]
+  C --> D["commit 'Release vX.Y.Z: msg'<br/>annotated tag vX.Y.Z"]
+  D --> E[push main + tag]
+  E --> F[gh release create<br/>optional: attach .sif]
+```
+
+Without `gh` (or not logged in) it prints the URL to create the release by hand.
+
+### Commits between releases
+
+Without `--release` the version is bumped and committed, but **no image is built** and
+`params.container` keeps pointing at the last released image. So `main` always runs with
+a real, released image, and a code-only fix never forces a rebuild.
+
+`SKIP_BUILD=1 ./release.sh …` makes `build.sh` write an empty fake image (only for
+testing `release.sh` itself).
+
+## When to release with an image
+
+| Change | Command |
+|---|---|
+| script / page / wiring fix | `./release.sh -m "…"` |
+| new module, no new software | `./release.sh -m "…" --minor` |
+| new package, new tool, new R/Quarto version | `./release.sh -m "…" --release` (`--minor` or `--major` as appropriate) |
+| result of an analysis is meant to be cited / archived | `--release` (and `--upload` or archive the image elsewhere) |
+
+## Reproducing an old run
+
+Everything needed is in the run's snapshot `results/pipeline_info/params_<timestamp>.yml`:
+
+```yaml
+run:
+  pipeline: "0.2.0"
+  software: "apptainer:/…/containers/nf1_v0.2.0.sif"
+```
+
+```bash
+git -C nextflow-apptainer-template checkout v0.2.0                 # the code of that version
+# the image of that version: from the release, the archive, or rebuild
+nextflow-apptainer-template/containers/build.sh
+PARAMS=results/pipeline_info/params_20261127_191615.yml ./run.sh   # the same settings
+```
+
+::: {.callout-warning}
+Don't rebuild and overwrite the image of a version that was already used for results
+(`build.sh --force` on a released version). A rebuild from the same recipe gives the
+same package versions, but archive the original `.sif` when exact bit-identity matters.
+:::

@@ -1,0 +1,184 @@
+---
+title: "Container"
+subtitle: "The one Apptainer image: contents, build, adding software"
+engine: markdown
+---
+
+## One image for everything
+
+All tasks run in **one** image, `containers/nf1_v<version>.sif`, built from
+`containers/nf1.def`. It holds software only — never pipeline code.
+
+| Software | Version | Source |
+|---|---|---|
+| Base | Ubuntu 24.04 (noble) | `rocker/r-ver:{{< var r >}}` |
+| R | {{< var r >}} | Rocker |
+| jsonlite, knitr, rmarkdown, yaml, reticulate | CRAN snapshot 2026-11-02 | Posit Package Manager binaries |
+| Python | 3.12 | Ubuntu, venv `/opt/venv` |
+| matplotlib, numpy + all dependencies | pinned in `containers/requirements.txt` | pip |
+| Quarto | {{< var quarto >}} (bundles pandoc, deno, dart-sass) | release tarball |
+| system | `ca-certificates wget procps python3-dev fonts-dejavu-core` | apt |
+
+Nextflow is **not** in the image: it runs on the host and starts each task with
+`apptainer exec`.
+
+## The recipe, section by section
+
+```singularity
+Bootstrap: docker
+From: rocker/r-ver:4.5.2              # fixed R version on Ubuntu 24.04
+
+%arguments
+    VERSION=unknown                   # set by build.sh: --build-arg VERSION=<manifest.version>
+
+%labels
+    nf1.title       nf1
+    nf1.version     {{ VERSION }}     # = git tag without "v"
+    r.snapshot      2026-11-02
+    ...
+
+%files
+    requirements.txt /opt/requirements.txt
+
+%environment
+    export PATH=/opt/venv/bin:/opt/quarto/bin:$PATH
+    export RETICULATE_PYTHON=/opt/venv/bin/python   # Python chunks in R pages
+    export QUARTO_PYTHON=/opt/venv/bin/python
+    export PYTHONNOUSERSITE=1                       # never use packages from the host home
+    export R_LIBS_USER=/nonexistent
+
+%post
+    R_SNAPSHOT=2026-11-02
+    QUARTO_VERSION=1.11.9
+    R_PACKAGES="jsonlite knitr rmarkdown yaml reticulate"
+    apt-get install … python3 python3-venv python3-dev fonts-dejavu-core
+    # R packages from a dated snapshot: same versions on every build
+    echo "options(repos = c(CRAN = 'https://p3m.dev/cran/__linux__/noble/${R_SNAPSHOT}'))" >> …/Rprofile.site
+    install2.r --error --skipinstalled $R_PACKAGES
+    python3 -m venv /opt/venv && /opt/venv/bin/pip install -r /opt/requirements.txt
+    # Quarto release tarball into /opt/quarto
+    ...
+
+%test
+    # versions + an end-to-end render of a page with an R and a Python chunk
+    ...
+    echo "nf1 image OK"
+```
+
+Why some details are there:
+
+| Detail | Reason |
+|---|---|
+| dated CRAN snapshot (Posit Package Manager) | the same R package versions on every rebuild, as precompiled binaries (fast) |
+| `requirements.txt` with **all** dependencies pinned | `pip` resolves nothing at build time; a rebuild installs the identical set |
+| `python3-dev` | reticulate needs `libpython` (the first build failed without it) |
+| `TAR_OPTIONS=--no-same-owner` | fakeroot builds cannot restore foreign uids |
+| labels `nf1.*` instead of OCI labels | the Rocker base already sets `org.opencontainers.image.title/version` and Apptainer keeps inherited labels |
+| `PYTHONNOUSERSITE`, `R_LIBS_USER=/nonexistent` | packages in the user's home can never leak into a run |
+| `%test` renders a Quarto page | proves the whole REPORT tool chain works before the image is used |
+
+## Build
+
+```bash
+containers/build.sh                       # apptainer, --fakeroot unless root
+containers/build.sh singularity
+containers/build.sh apptainer --force     # overwrite an existing image
+```
+
+`build.sh` reads `manifest.version` from `nextflow.config`, builds
+`containers/nf1_v<version>.sif` and passes the version as a build argument (label
+`nf1.version`). Images are git-ignored.
+
+Inspect an image:
+
+```bash
+apptainer inspect containers/nf1_v0.0.1.sif           # labels
+apptainer test    containers/nf1_v0.0.1.sif           # re-run %test
+apptainer exec    containers/nf1_v0.0.1.sif R --version
+apptainer exec    containers/nf1_v0.0.1.sif /opt/venv/bin/pip freeze
+apptainer shell   containers/nf1_v0.0.1.sif           # interactive
+```
+
+## Adding software
+
+Every change below means a new image, therefore a **release** (`./release.sh --release`),
+so that the version number keeps identifying the software.
+
+### An R package
+
+Add it to `R_PACKAGES` in `%post` and to the check loop in `%test`:
+
+```bash
+R_PACKAGES="jsonlite knitr rmarkdown yaml reticulate data.table ggplot2"
+```
+
+It comes from the same dated snapshot. To move to newer package versions, change
+`R_SNAPSHOT` (all R packages move together). Bioconductor packages: install with
+`BiocManager::install(..., version = "3.22")` — pin the Bioconductor release explicitly.
+
+### A Python package
+
+```bash
+# 1. add it with a version in containers/requirements.txt
+pandas==2.3.3
+# 2. build, then refresh the dependency pins from the new image
+containers/build.sh --force
+apptainer exec containers/nf1_vX.Y.Z.sif /opt/venv/bin/pip freeze
+# 3. copy new dependencies into requirements.txt (all pinned)
+```
+
+### A command-line tool
+
+From apt (version fixed by the Ubuntu release):
+
+```bash
+apt-get install -y --no-install-recommends … samtools
+```
+
+or a pinned release binary / source build in `%post`, with the version in a variable and
+a `%labels` entry:
+
+```bash
+SAMTOOLS_VERSION=1.22
+wget -nv https://github.com/samtools/samtools/releases/download/${SAMTOOLS_VERSION}/samtools-${SAMTOOLS_VERSION}.tar.bz2
+...
+```
+
+Add a line to `%test` that calls the tool, so a broken install fails the build.
+
+### Another Quarto or R version
+
+Change `QUARTO_VERSION` or the `From:` line (and `r.version` label). These touch every
+page or script: run the full test (`./run.sh --test`) with the new image before releasing.
+
+## Development without rebuilding
+
+While you develop a module that needs a new package you can either
+
+- install the package on the host and run `./run.sh --test --host`, or
+- build a local image (`containers/build.sh --force`) and run with
+  `./run.sh --test --container $PWD/containers/nf1_vX.Y.Z.sif`.
+
+Pipeline code needs no rebuild at all: module scripts, `bin/` and `R/functions.R` are
+mounted from the checkout.
+
+## Where to keep images
+
+| Where | When |
+|---|---|
+| `containers/` of the clone | default; `params.container` points there |
+| a shared directory (`/data/shared/containers/`) | several users/projects; set `container:` in `params.yml` |
+| attached to the GitHub release (`--upload`) | images < 2 GiB |
+| Zenodo / object storage | larger images, long-term archiving with a DOI |
+
+Since the image is built from a pinned recipe it can be rebuilt, but archiving the
+`.sif` itself is the only guarantee of bit-identical software years later (base images
+and download URLs can disappear).
+
+## Singularity, Docker, HPC
+
+- **Singularity**: `PROFILE=singularity ./run.sh`, `containers/build.sh singularity`.
+- **Docker** is not set up: the image is an Apptainer SIF. A Docker profile would need a
+  Dockerfile with the same content.
+- **HPC**: load the engine (`module load Apptainer`); images on a parallel file system work
+  directly. Bind data locations outside the project with `--bind`.

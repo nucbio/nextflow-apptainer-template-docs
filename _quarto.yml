@@ -1,0 +1,44 @@
+project:
+  type: website
+  output-dir: docs
+  resources:
+    - .nojekyll
+  render:
+    - "*.qmd"
+
+website:
+  title: "nextflow-apptainer-template"
+  page-footer:
+    center: "nextflow-apptainer-template v{{< var version >}}"
+  repo-url: https://github.com/nucbio/nextflow-apptainer-template-docs
+  repo-actions: [source, issue]
+  search: true
+  navbar:
+    left:
+      - href: index.qmd
+        text: Home
+      - text: Guide
+        menu:
+          - get-started.qmd
+          - new-project.qmd
+          - add-analytic.qmd
+          - configuration.qmd
+      - text: Reference
+        menu:
+          - structure.qmd
+          - how-it-works.qmd
+          - container.qmd
+          - releases.qmd
+      - architecture.qmd
+    right:
+      - icon: github
+        href: https://github.com/nucbio/nextflow-apptainer-template
+
+format:
+  html:
+    theme:
+      light: cosmo
+      dark: darkly
+    toc: true
+    code-copy: true
+

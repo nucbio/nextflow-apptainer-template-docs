@@ -1,0 +1,206 @@
+---
+title: "New project"
+subtitle: "Turn the template into an individual analytical project"
+engine: markdown
+---
+
+There are two ways to use the template, and most real work uses both:
+
+| | **A. Analysis project** | **B. Your own pipeline** |
+|---|---|---|
+| Goal | analyse one dataset | build a pipeline with your own analytics |
+| What you create | a project folder: `params.yml`, `data/`, `results/` | a new git repository derived from the template |
+| Code changes | none | new modules, image packages, name |
+| Repeats | once per dataset | once per pipeline; then A for each dataset |
+
+## A. An analysis project
+
+An analysis project is a folder that holds one analysis: inputs, settings, results and
+a clone of the pipeline at a fixed version.
+
+### 1. Create the folder and clone a release
+
+```bash
+mkdir -p ~/projects/2026-liver-rnaseq && cd ~/projects/2026-liver-rnaseq
+git clone --branch vX.Y.Z https://github.com/<org>/<pipeline>.git
+```
+
+Use a **release tag**, not `main`: the tag fixes code and image together (see
+[Releases](releases.qmd)).
+
+### 2. Get the image of that release
+
+```bash
+<pipeline>/containers/build.sh          # or download the .sif attached to the release
+```
+
+On a shared system keep one copy of each image in a common place and point to it:
+
+```yaml
+# params.yml
+container: /data/shared/containers/nf1_vX.Y.Z.sif
+```
+
+### 3. Initialise and test
+
+```bash
+<pipeline>/project/run.sh --init
+./run.sh --test
+```
+
+### 4. Add data and settings
+
+```bash
+cp /path/to/raw/*.txt data/            # or ln -s (then see `bind` in Configuration)
+$EDITOR params.yml                      # list samples, change settings, delete untouched keys
+./run.sh
+```
+
+### 5. Version the project itself
+
+The project folder is worth its own git repository: it records *which* settings
+produced *which* results. Track the small text files, ignore the big ones:
+
+```bash
+git init
+cat > .gitignore <<'EOF'
+data/
+results/
+results_test/
+run/
+nextflow-apptainer-template/
+EOF
+git add params.yml run.sh .gitignore
+git commit -m "Analysis setup"
+```
+
+To pin the pipeline revision inside the project repository, add it as a submodule
+instead of a plain clone (and drop its line from `.gitignore`):
+
+```bash
+git submodule add https://github.com/<org>/<pipeline>.git <pipeline>
+git -C <pipeline> checkout vX.Y.Z
+git add .gitmodules <pipeline> && git commit -m "Pipeline vX.Y.Z"
+```
+
+Even without that, every run records the pipeline version and image in
+`results/pipeline_info/params_<timestamp>.yml`. The `commit` field there is `local`
+for a cloned checkout, so the version number (that is, a release tag) is what
+identifies the code.
+
+### 6. Iterate
+
+```bash
+$EDITOR params.yml && ./run.sh -resume     # only affected tasks re-run
+```
+
+### 7. Update the pipeline
+
+```bash
+git -C <pipeline> fetch --tags && git -C <pipeline> checkout vX.Y.Z+1
+<pipeline>/containers/build.sh             # if the release has a new image
+diff <pipeline>/project/params.yml params.yml   # new keys/sections are documented there
+./run.sh -resume
+```
+
+Your `params.yml` and `run.sh` are never overwritten by an update.
+
+## B. Your own pipeline from the template
+
+### 1. Create the repository
+
+On GitHub, *Use this template* (if enabled on the repository) or fork it.
+Without GitHub UI:
+
+```bash
+git clone https://github.com/nucbio/nextflow-apptainer-template.git my-pipeline
+cd my-pipeline
+git remote set-url origin git@github.com:<org>/my-pipeline.git
+git push -u origin main
+```
+
+### 2. Rename (optional, but recommended)
+
+The template's pipeline name is **nf1**. It appears in these places:
+
+| File | What to change |
+|---|---|
+| `nextflow.config` | `manifest.name`, `manifest.description`, the image name in `params.container` |
+| `containers/nf1.def` | rename the file; labels `nf1.title`, `nf1.version`; the final `echo "nf1 image OK"` |
+| `containers/build.sh` | `SIF="nf1_v${VERSION}.sif"` and the `.def` file name |
+| `release.sh` | `SIF="containers/nf1_${TAG}.sif"`, the `sed` that rewrites `params.container`, release title/notes |
+| `main.nf` | `log.info "nf1 v…"` |
+| `modules/index/index.nf` | footer `"nf1 v${cfg.version} · …"` |
+| `utils/pipeline.nf` | error message of `checkContainer()` |
+| `project/run.sh`, `project/params.yml`, `test_data/params.yml` | comments, test title |
+| `README.md`, `CLAUDE.md` | text |
+
+```bash
+grep -rn "nf1" --exclude=*.sif .        # find all occurrences
+```
+
+Keep the pattern `<name>_v<version>.sif` consistent between `build.sh`, `release.sh`
+and `nextflow.config` — `release.sh` relies on it to repoint `params.container`.
+
+### 3. Reset the version
+
+Set `manifest.version = '0.0.0'` in `nextflow.config`; the first
+`./release.sh --release` makes it `0.0.1` (`0.1.0` with `--minor`) and builds the first image.
+
+### 4. Replace the example analytics
+
+The examples are there to copy from. Typically:
+
+1. Keep `input`, `parameters`, `report`, `index` (shared machinery).
+2. Write your first module by copying the closest example (see
+   [Add an analytic](add-analytic.qmd)):
+
+   | Your analytic is … | Copy |
+   |---|---|
+   | per sample, R | `analysis1` |
+   | per sample, needs two inputs of the same sample | `analysis2` |
+   | per sample, Python | `analysis3` |
+   | over all samples, or several steps, or an outside tool | `analysis4` |
+
+3. Remove the example modules you don't need: delete `modules/analysisN/`, its
+   `include` and its ANALYTICS line in `main.nf`, its section in
+   `project/params.yml` and `test_data/params.yml`.
+4. Replace `fun1`/`plot_numbers`/`plot_samples` in `R/functions.R` with your shared code.
+
+### 5. Adapt the input page
+
+`modules/input/input.qmd` plots one number per file. Replace it with something that
+fits your inputs (a table of samples and file sizes, read counts, …) or switch it off
+with `report: {enabled: false}` in `modules/input/input.yml`.
+
+### 6. Put your software into the image
+
+Add R packages to `R_PACKAGES` in the `.def`, Python packages to `requirements.txt`,
+system tools to the `apt-get install` line or as a separate build step. See
+[Container](container.qmd).
+
+### 7. Real test data
+
+Replace `test_data/` with a small but realistic dataset (seconds to run, a few
+MB at most) and update `test_data/params.yml`. Keep `report: {strict: true}` there,
+so a broken page fails the test.
+
+### 8. Release
+
+```bash
+./release.sh -m "first release" --minor --release
+```
+
+From now on each dataset is an [analysis project](#a.-an-analysis-project) that clones
+a release of *your* pipeline.
+
+## Checklist
+
+- [ ] repository created, remote set, `main` branch
+- [ ] name replaced (`grep -rn nf1`), version reset
+- [ ] own modules added, unneeded examples removed (folder + include + ANALYTICS line + params sections)
+- [ ] software added to the image, `containers/build.sh` passes its `%test`
+- [ ] `test_data/` replaced; `./run.sh --test` passes in the image **and** with `--host` if you develop on the host
+- [ ] `project/params.yml` documents every section
+- [ ] `README.md` updated; `CLAUDE.md` decisions still true
+- [ ] first `--release`

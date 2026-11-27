@@ -1,0 +1,236 @@
+---
+title: "Configuration"
+subtitle: "params.yml, run.sh and the results"
+engine: markdown
+---
+
+## `params.yml`
+
+One file holds all settings of a run. It has **one section per module** plus a few
+top-level options. Created by `run.sh --init` from
+`nextflow-apptainer-template/project/params.yml`, which documents every section.
+
+```yaml
+input:
+  samples:
+    - id: "A"
+      file: data/A.txt
+      condition: control
+    - id: "B"
+      file: data/B.txt
+      condition: treated
+
+analysis1:
+  multiplier: 2
+
+analysis4:
+  descending: false
+
+report:
+  color: steelblue
+
+index:
+  title: "Pipeline results"
+```
+
+### Rules
+
+- **Defaults come from the module.** `settings.<name>` = `modules/<name>/<name>.yml`
+  deep-merged with section `<name>` of `params.yml`. Leave out what you don't change.
+  Nested blocks merge too: `analysis1: {report: {enabled: false}}` keeps the page's
+  title, group and order.
+- **The module's `.yml` documents every key.** Read it to see what can be set.
+- **Typos are reported.** An unknown section or an unknown key gives a warning
+  (`params file: unknown key(s) [analysis1.multipler]`). `enabled` is allowed everywhere.
+- **Relative paths are relative to the project folder** (the parent of the pipeline
+  folder).
+- **Equal key names in different modules never clash**: they live in different sections.
+
+### Switching modules and pages
+
+```yaml
+analysis3:
+  enabled: false            # skip the module (and its page)
+
+analysis2:
+  report: {enabled: false}  # compute, but no page
+```
+
+If a disabled module is needed by an enabled one, the run stops before any task:
+
+```
+module 'analysis1' is needed by another enabled module, but it is disabled or not run:
+enable it (`analysis1: {enabled: true}`) or disable the modules that use it
+```
+
+### The `report:` block of a module
+
+Each module with a page has a `report:` block in its `.yml`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | produce the page |
+| `title` | — | page title, link text on the home page and in the sidebar |
+| `group` | `Analyses` | sidebar section (e.g. Inputs, Analyses, Cohort); group `Run` is always last |
+| `order` | `100` | position in the sidebar and home page (lower first) |
+| `description` | `''` | one line on the home page |
+
+Page settings never reach the compute process, so changing them never re-runs an
+analysis.
+
+### Samples
+
+`input.samples` is a list of maps. `id` and `file` are required, any other key
+(`condition`, `replicate`, `batch`, …) becomes part of the sample's `meta` and is
+available in every task (`task.json`) and on every page (`params$samples`).
+
+```yaml
+input:
+  samples:
+    - {id: "S01", file: data/S01.fastq.gz, condition: control, replicate: 1}
+    - {id: "S02", file: data/S02.fastq.gz, condition: treated, replicate: 1}
+```
+
+For many samples, keep the list in its own file:
+
+```yaml
+input:
+  samples: samples.yml        # relative to the project folder; holds the same list
+```
+
+`samplesOf()` validates the list once, before any task: non-empty, every entry has
+`id` and `file`, ids are unique, every file exists. There is no CSV sample sheet and
+file names are never parsed — everything a module needs to know about a sample is in
+`meta`.
+
+### Shared sections
+
+| Section | File | Keys |
+|---|---|---|
+| `report` | `modules/report/report.yml` | `color` (colour of all plots), `strict` (`true`: a page that fails after retries stops the run) |
+| `index` | `modules/index/index.yml` | `title`, `theme` (Bootswatch: cosmo, flatly, darkly, …), `intro` (Markdown at the top of the home page) |
+| `parameters` | `modules/parameters/parameters.yml` | only its `report:` block |
+
+### Top-level options
+
+These are not sections; set them in `params.yml` or on the command line (`--outdir …`).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `outdir` | `<project>/results` | output folder |
+| `container` | `nextflow-apptainer-template/containers/nf1_v<last release>.sif` | image used with `-profile apptainer`/`singularity` |
+| `bind` | — | extra host paths to mount, e.g. `/mnt/data1`; only needed when inputs are symlinks pointing outside the project |
+
+## `run.sh`
+
+```bash
+./run.sh                         # params.yml of the project, tasks in the image
+./run.sh -resume                 # reuse every task that is still valid
+./run.sh --test                  # test data -> results_test/
+./run.sh --host                  # no container: software from the host PATH
+PARAMS=other.yml ./run.sh        # another params file (relative to where you are)
+PROFILE=singularity ./run.sh     # another profile (comma list allowed: apptainer,myhpc)
+./run.sh -profile myprofile      # your own -profile wins; nothing is added
+./run.sh --test -resume          # any further arguments go to Nextflow
+./run.sh --init                  # copy run.sh + params.yml, create data/ (never overwrites)
+```
+
+| Command | Params file | Output |
+|---|---|---|
+| `./run.sh` | `$PARAMS`, else `<project>/params.yml`; stops if neither exists | `results/` |
+| `./run.sh --test` | `nextflow-apptainer-template/test_data/params.yml` | `results_test/` |
+| `./run.sh --init` | — | copies files |
+
+There is **no silent fallback** to test data: without a params file, `run.sh` stops
+and suggests `--init` or `--test`.
+
+`run.sh` starts Nextflow from `<project>/run/`, so `work/`, `.nextflow/` and the logs
+never clutter the project or the pipeline folder. Without the script:
+
+```bash
+mkdir -p run && cd run
+nextflow run ../nextflow-apptainer-template/main.nf -params-file ../params.yml -profile apptainer
+```
+
+## Results
+
+```
+results/
+  data/<module>/        the `data` emit of every compute module
+  data/index.json       one entry per published item: module, meta, files
+  report/index.html     the report website
+  report/pages/<module>.html
+  pipeline_info/
+    params_<timestamp>.yml               settings snapshot (re-runnable)
+    execution_report_<timestamp>.html    Nextflow: tasks, times, CPU, memory
+    execution_timeline_<timestamp>.html
+    execution_trace_<timestamp>.txt
+    pipeline_dag_<timestamp>.html
+```
+
+All files of one run share the same `<timestamp>`, also shown in the website footer.
+
+### The settings snapshot
+
+Every run writes the final settings (defaults + params file) plus
+
+```yaml
+run:
+  name: "nostalgic_mcnulty"
+  start: "2026-11-27T19:16:15.764088122+01:00"
+  nextflow: "26.10.7"
+  pipeline: "0.0.1"           # manifest.version
+  commit: "local"             # see below
+  software: "apptainer:/…/containers/nf1_v0.0.1.sif"
+output:
+  outdir: /…/my-project/results
+```
+
+`commit` is Nextflow's `workflow.commitId`. It is only set when Nextflow itself
+fetched the pipeline (`nextflow run <org>/<repo> -r vX.Y.Z`); for a local clone, as
+`run.sh` uses it, it is `local`, and the code is identified by `pipeline` (the
+version) — another reason to run analyses from a release tag.
+
+The snapshot is a valid params file. To repeat a run exactly:
+
+```bash
+PARAMS=results/pipeline_info/params_20261127_191615.yml ./run.sh
+```
+
+It is also rendered as the **Run parameters** page of the website.
+
+### Resume
+
+```bash
+./run.sh -resume
+```
+
+Nextflow reuses every task whose inputs, script, settings and container are unchanged.
+What re-runs after a change:
+
+| You changed | Re-runs |
+|---|---|
+| a module script | the tasks of that module and everything downstream |
+| `R/functions.R` | tasks that stage it (e.g. `analysis1`) and pages that use it |
+| a compute setting of `analysis1` | `analysis1` and its downstream modules |
+| a page title / `report:` setting | only that page and `INDEX` |
+| a page `.qmd` | only that page and `INDEX` |
+| the image (`--container`) | everything |
+| nothing | the parameters page and `INDEX` (the snapshot is new each run) |
+
+### Failures
+
+| Where | Behaviour |
+|---|---|
+| settings, samples, dependencies, container | stop **before** any task, with a clear message |
+| a compute task | stops the run (data errors are never hidden) |
+| a report page | retried twice; then skipped and listed under "Not produced"; the run completes with a warning. With `report: {strict: true}` it stops the run instead |
+
+Nextflow's own summary says "FAILED" as soon as any attempt failed; the pipeline's final
+message says what that actually means.
+
+### Large data
+
+Results are **copied** from `run/work/`. On a shared file system with large outputs, set
+`workflow.output.mode = 'link'` in `nextflow.config` to avoid the second copy — results
+then point into `run/work/`, which must be kept.

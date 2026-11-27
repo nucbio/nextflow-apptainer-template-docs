@@ -1,0 +1,280 @@
+---
+title: "How it works"
+subtitle: "The Nextflow part, the Apptainer part, and how they work together"
+engine: markdown
+---
+
+## The split in one sentence
+
+**Nextflow runs on the host and decides *what* runs; Apptainer provides *the software*
+each task runs with; the pipeline *code* comes from the git checkout.**
+
+```{mermaid}
+flowchart TB
+  subgraph HOST["Host (laptop, workstation, HPC node)"]
+    RUN["./run.sh"] --> NF["nextflow run main.nf<br/>(Java, on the host)"]
+    NF --> WD["run/work/&lt;hash&gt;/<br/>task directories"]
+    CODE["checkout:<br/>modules/*/resources/usr/bin/<br/>bin/, R/functions.R"]
+    DATA["data/, params.yml"]
+  end
+  subgraph IMG["Apptainer image nf1_vX.Y.Z.sif (read-only)"]
+    SW["R 4.5.2 + packages<br/>Python 3.12 venv<br/>Quarto 1.11.9"]
+  end
+  NF -- "apptainer exec<br/>per task" --> IMG
+  WD -. mounted .-> IMG
+  CODE -. "mounted, on PATH" .-> IMG
+  DATA -. "staged as symlinks" .-> WD
+```
+
+Three things are deliberately kept apart:
+
+| What | Lives in | Changes when | Cost of a change |
+|---|---|---|---|
+| Orchestration | Nextflow on the host | Nextflow is upgraded | none for the image |
+| Software (R, Python, Quarto, packages) | the image | a package is added or updated | rebuild + release |
+| Pipeline code (scripts, pages, wiring) | the git checkout | every fix | none: re-runs only affected tasks |
+
+## A run, step by step
+
+1. **`run.sh`** finds the pipeline folder (the one subfolder with `main.nf`), picks the
+   params file (`--test`: `test_data/params.yml`; else `$PARAMS`; else
+   `<project>/params.yml`), adds `-profile apptainer` unless told otherwise, `cd`s into
+   `<project>/run/` and executes
+   `nextflow run <pipeline>/main.nf -params-file <file> -profile apptainer …`.
+2. **Settings.** `allSettings()` finds every module folder with a `<name>.yml`, deep-merges
+   it with the section `<name>` of the params file and warns about unknown sections/keys.
+3. **Container check.** `checkContainer()` stops if `apptainer` is not on `PATH` or the
+   image file does not exist; it returns `host` or `apptainer:/path/nf1_vX.Y.Z.sif`.
+4. **Snapshot.** All final settings plus `run:` (run name, start, Nextflow version, pipeline
+   version, git commit, software) and `output:` are written to
+   `results/pipeline_info/params_<timestamp>.yml`.
+5. **Samples.** `samplesOf()` validates `input.samples` (ids unique, files exist) and builds
+   the channel of `[meta, file]` pairs.
+6. **ANALYTICS block.** Each enabled module is called with `need(mods, '<input>')` and its
+   compute settings; its emits are stored in `mods.<name>`.
+7. **Pages.** For every module that ran and has an enabled page, one `REPORT` job renders the
+   page with that module's `page` channel.
+8. **Website.** `INDEX` assembles all fragments into a Quarto website.
+9. **Publish.** The `data` emit of every compute module is copied to
+   `results/data/<module>/`, the website to `results/report/`.
+10. **onComplete** prints the report path, or says plainly that some pages were skipped.
+
+## The Nextflow part
+
+### `main.nf`: wiring only
+
+```groovy
+// ===== Modules: one include per module ======
+include { ANALYSIS1 } from './modules/analysis1/analysis1'
+...
+workflow {
+    main:
+    settings = allSettings()
+    ...
+    mods = [input: [data: ch_input, page: ch_input]]
+
+    // ===== ANALYTICS: the only block to edit when adding a module =====
+    if( isOn(settings.analysis1) )
+        mods.analysis1 = ANALYSIS1(need(mods, 'input'), computeCfg(settings.analysis1))
+
+    if( isOn(settings.analysis2) )   // pair each sample with its analysis1 result
+        mods.analysis2 = ANALYSIS2(
+            need(mods, 'input').join(need(mods, 'analysis1'), failOnMismatch: true, failOnDuplicate: true),
+            computeCfg(settings.analysis2))
+    ...
+    // ===== everything below is generic: do not edit for a new module =====
+    ...
+    publish:
+    data   = ch_data
+    report = INDEX.out
+}
+output { data { path { r -> "data/${r.module}" }; index { path 'data/index.json' } }
+         report { path '.' } }
+```
+
+`mods` is a map *module name → emits*. A module's result is used by another module
+only through `need(mods, 'name')`, which returns its `data` channel — or stops the run if
+that module is disabled. The dependency graph is therefore visible in one block.
+
+### Channels and `meta`
+
+Every data channel carries tuples `[meta, file]` (or `[meta, [files]]`, or
+`[meta, dir]`). `meta` is a map built once from the sample list:
+
+```yaml
+# params.yml                         # becomes meta
+- id: "A"                            # [id: 'A', condition: 'control']
+  file: data/A.txt
+  condition: control
+```
+
+Modules pass `meta` through unchanged. Output files are named from `meta.id`
+(`f2-${meta.id}.txt`), and pairing uses `join` on `meta` with
+`failOnMismatch`/`failOnDuplicate`. **File names are never parsed.**
+
+### A module workflow
+
+```groovy
+process ANALYSIS1_RUN {
+    input:
+    tuple val(meta), path(infile)
+    path functions                  // R/functions.R, staged
+    val cfg                         // [multiplier: 2]
+
+    output:
+    tuple val(meta), path("f2-${meta.id}.txt"), emit: data
+
+    script:
+    """
+    ${taskJson(meta, cfg)}
+    analysis1.R --params task.json --lib ${functions} --in ${infile} --out f2-${meta.id}.txt
+    """
+}
+
+workflow ANALYSIS1 {
+    take: samples; cfg
+    main: ANALYSIS1_RUN(samples, file("${projectDir}/R/functions.R"), cfg)
+    emit:
+    data = ANALYSIS1_RUN.out.data      // used downstream, published
+    page = ANALYSIS1_RUN.out.data      // what the page reads
+}
+```
+
+### The task contract: `task.json`
+
+`taskJson(meta, cfg)` writes a heredoc into the task script:
+
+```bash
+cat > task.json <<'EOF'
+{"meta":{"id":"A","condition":"control"},"cfg":{"multiplier":2}}
+EOF
+analysis1.R --params task.json --lib functions.R --in A.txt --out f2-A.txt
+```
+
+Scripts read parameters from this JSON (R: `jsonlite`, Python: `json`, Rust: `serde`).
+Values are never pasted into code, so quoting, types and nested settings just work,
+and the task directory documents exactly what the script received. An outside tool
+without JSON support gets its few options as plain flags (`ANALYSIS4_RANK`).
+
+### Module binaries
+
+`nextflow.enable.moduleBinaries = true` puts `modules/<name>/resources/usr/bin/` on
+`PATH` **only for that module's processes** (and `bin/` for all). Inside the
+container, Nextflow mounts these folders, so the scripts come from the checkout,
+not the image. Because the scripts are part of the task's hash, editing one re-runs
+exactly the tasks that call it under `-resume`.
+
+Scripts must be executable and named after the module (`analysis1.R`, not `run.R`):
+host directories come first on `PATH`, so a generic name could resolve to the wrong
+script.
+
+### Settings flow
+
+```{mermaid}
+flowchart LR
+  Y["modules/&lt;name&gt;/&lt;name&gt;.yml<br/>(defaults)"] --> M{deep merge}
+  P["params.yml<br/>section &lt;name&gt;"] --> M
+  M --> S["settings.&lt;name&gt;"]
+  S -->|computeCfg: without enabled, report| C["process cfg<br/>→ task.json"]
+  S -->|report: block| PG["page meta: title, group, order"]
+  S -->|whole section| Q["params$settings of the page"]
+  S --> SN["snapshot → pipeline_info/"]
+```
+
+`computeCfg()` removes `enabled` and `report` before settings reach a process, so a
+new page title never invalidates the task cache.
+
+### Workflow outputs
+
+Publishing uses Nextflow's workflow outputs (`publish:` section + `output {}` block),
+configured in `nextflow.config` (`outputDir = params.outdir`,
+`workflow.output.mode = 'copy'`). Modules contain no `publishDir` and don't know the
+results layout. `results/data/index.json` lists module, meta and files of every
+published item — a machine-readable catalogue for downstream tools.
+
+### The report part (also Nextflow)
+
+```{mermaid}
+flowchart LR
+  A1[ANALYSIS1.page] --> R1[REPORT analysis1]
+  A2[ANALYSIS2.page] --> R2[REPORT analysis2]
+  IN[input.page] --> R0[REPORT input]
+  SN[snapshot] --> RP[REPORT parameters]
+  R0 & R1 & R2 & RP -->|fragments: executed .md + figures| IX[INDEX]
+  IX --> SITE[results/report/]
+```
+
+- `REPORT` runs **one job per page**, in parallel. It writes the page parameters
+  (`files`, `samples`, `report`, `settings`) into `params.yml`, copies the page template,
+  runs `quarto render --to gfm --execute-params params.yml` and emits a **fragment**:
+  executed Markdown with a title block plus its figures. Data files stay symlinks.
+- `INDEX` runs no analysis code. It generates `_quarto.yml` (sidebar section per
+  `report.group`, pages sorted by `report.order`, version in the footer) and the home
+  page, copies the fragments and renders the website. Pages that were expected but did
+  not arrive are listed under **"Not produced"** — there are never broken links.
+- Label `report` has its own error strategy: retry twice, then ignore (or terminate with
+  `report.strict: true`). Compute processes keep the default: an error stops the run.
+
+## The Apptainer part
+
+### Profiles
+
+```groovy
+profiles {
+    apptainer {
+        process.container    = params.container
+        apptainer.enabled    = true
+        apptainer.autoMounts = true
+        apptainer.runOptions = params.bind ? "-B ${params.bind}" : ''
+    }
+    singularity { … same with singularity.* … }
+}
+```
+
+| Mode | How | Software comes from |
+|---|---|---|
+| `-profile apptainer` (default of `run.sh`) | `./run.sh` | the image |
+| `-profile singularity` | `PROFILE=singularity ./run.sh` | the image |
+| no profile | `./run.sh --host` | host `PATH` (development) |
+| combined | `PROFILE=apptainer,myhpc ./run.sh` | the image, plus your extra profile |
+
+`process.container` is set **only inside** the container profiles. Host and image runs
+therefore have different task hashes, and `-resume` never mixes their results.
+
+### What happens for each task
+
+1. Nextflow creates `run/work/<hash>/`, stages inputs as symlinks and writes `.command.sh`.
+2. It starts `apptainer exec … nf1_vX.Y.Z.sif /bin/bash .command.run`, with
+   - the task directory and the paths of its inputs mounted (`autoMounts`),
+   - `modules/<name>/resources/usr/bin/` and `bin/` mounted and put on `PATH`,
+   - extra paths from `--bind`.
+3. The script runs with R/Python/Quarto from the image and code from the checkout.
+4. Outputs land in the task directory on the host; Nextflow picks them up.
+
+The image is read-only and Nextflow does not mount your home directory. Quarto,
+knitr and matplotlib need writable caches, so `REPORT` and `INDEX` set
+`XDG_CACHE_HOME`, `XDG_DATA_HOME` and `MPLCONFIGDIR` to the task directory. The image
+itself sets `PYTHONNOUSERSITE=1` and `R_LIBS_USER=/nonexistent`, so packages in your
+home directory can never leak into a run.
+
+### Symlinked inputs
+
+Inputs are staged as symlinks. If `data/x.bam` is itself a symlink to `/mnt/storage/…`,
+that target must be visible inside the container: `--bind /mnt/storage` (or
+`bind: /mnt/storage` in `params.yml`).
+
+## How they fit together: who knows what
+
+| Component | Knows | Does not know |
+|---|---|---|
+| `run.sh` | where the project and pipeline are, which params file, which profile | modules, software |
+| `main.nf` | which modules exist and how they connect | software, file layout of results |
+| a module `.nf` | its processes, its inputs/outputs, the task contract | other modules (only gets channels), where results go |
+| a module script | how to compute, from `task.json` + `--in/--out` | Nextflow, the container |
+| a page `.qmd` | how to show the module's results, from `params` | Nextflow, the website |
+| `REPORT` / `INDEX` | the page contract | any analytic by name |
+| the image | software and versions | any pipeline code |
+
+Each layer can change without touching the others: a script fix doesn't touch the
+image; a new package doesn't touch the code; a new module doesn't touch
+`REPORT`/`INDEX`; a new executor (SLURM) doesn't touch any module.

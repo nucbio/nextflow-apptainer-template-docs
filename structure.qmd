@@ -1,0 +1,192 @@
+---
+title: "Structure"
+subtitle: "Every folder and file, and what it is for"
+engine: markdown
+---
+
+There are two levels: the **project folder** (one analysis: data, settings, results)
+and the **template repository** inside it (code only). Nothing of the project is ever
+written into the repository, and the repository never contains data.
+
+## The project folder
+
+```
+<project>/
+  params.yml        settings of this analysis (copy of nextflow-apptainer-template/project/params.yml)
+  run.sh            launcher (copy of nextflow-apptainer-template/project/run.sh)
+  data/             input files
+  nextflow-apptainer-template/    the pipeline code (git clone)
+  results/          created by a run
+    data/<module>/    data files of every compute module
+    data/index.json   module, sample meta and files of every published item
+    report/           the report website (index.html, pages/, site_libs/, search.json)
+    pipeline_info/    settings snapshot + Nextflow execution report, timeline, trace, DAG
+  results_test/     the same for the test run (./run.sh --test)
+  run/              Nextflow state: work/, .nextflow/, .nextflow.log*  (disposable)
+```
+
+| Path | Who writes it | Keep? | Notes |
+|---|---|---|---|
+| `params.yml` | you | **yes** (version it) | the only file you edit for a normal run |
+| `run.sh` | `--init` | yes | identical to the template; can be updated by deleting it and running `--init` again |
+| `data/` | you | yes | inputs; paths in `params.yml` are relative to the project folder |
+| `results/` | pipeline | yes | the deliverable |
+| `results_test/` | pipeline | no | proves the installation works |
+| `run/` | Nextflow | until you no longer need `-resume` | can grow large; delete freely |
+
+## The template repository
+
+```
+nextflow-apptainer-template/
+  main.nf                 wiring: includes, ANALYTICS block, generic report/website/publish part
+  nextflow.config         manifest (version), params, container profiles, error strategy, outputs, run reports
+  utils/pipeline.nf       helper functions (settings, samples, need, taskJson, pages); no processes
+  modules/
+    input/                page-only module: the sample list and its page
+    analysis1/ … analysis4/   example analytics (copy one to start your own)
+    parameters/           page-only module: the "Run parameters" page
+    report/               REPORT process: renders one page per module
+    index/                INDEX process: assembles the website
+  R/functions.R           shared R code (modules and pages source it)
+  bin/                    shared scripts, on PATH for every process
+  containers/
+    nf1.def               Apptainer recipe of the one image
+    requirements.txt      pinned Python packages of the image
+    build.sh              builds containers/nf1_v<version>.sif
+  project/
+    run.sh                launcher (copied to the project by --init)
+    params.yml            documented template of a real run (copied by --init)
+  test_data/
+    f1-1.txt, f1-2.txt    tiny inputs
+    params.yml            settings of the test run (output to results_test/, strict pages)
+  release.sh              version bump, image build, tag, GitHub release
+  README.md               user documentation
+  CLAUDE.md               architecture and decisions (also read by AI coding assistants)
+  .gitignore              *.sif, Nextflow state
+```
+
+### Where is the Nextflow part?
+
+| File | Nextflow role |
+|---|---|
+| `main.nf` | the entry workflow; the only file with knowledge of *which* modules exist and how they connect |
+| `nextflow.config` | `manifest`, default `params`, `profiles` (apptainer, singularity), `process` error strategy for label `report`, `outputDir` / `workflow.output.mode`, run reports, `nextflow.enable.moduleBinaries` |
+| `utils/pipeline.nf` | plain Groovy functions used by `main.nf` and modules (no processes) |
+| `modules/<name>/<name>.nf` | one **workflow** `<NAME>` per analytic, wrapping one or more **processes** `<NAME>_<STEP>` |
+| `modules/report/report.nf` | process `REPORT` (generic) |
+| `modules/index/index.nf` | process `INDEX` (generic) |
+| `project/run.sh` | wrapper around `nextflow run` |
+
+### Where is the Apptainer part?
+
+| File | Apptainer role |
+|---|---|
+| `containers/nf1.def` | the recipe: base image, packages, environment, labels, self-test |
+| `containers/requirements.txt` | Python packages (all pinned) copied into the image |
+| `containers/build.sh` | `apptainer build --fakeroot` → `nf1_v<version>.sif` |
+| `containers/nf1_v*.sif` | the built images (**not in git**) |
+| `nextflow.config` → `profiles` | tells Nextflow to run every task in `params.container` |
+| `utils/pipeline.nf` → `checkContainer()` | stops early if the engine or the image is missing |
+| `project/run.sh` | adds `-profile apptainer` by default |
+| `release.sh` | builds the image of a release and points `params.container` at it |
+
+### Where is the Quarto part?
+
+| File | Quarto role |
+|---|---|
+| `modules/<name>/<name>.qmd` | the page template of a module (R or Python chunks) |
+| `modules/report/report.nf` | executes one page → Markdown fragment + figures |
+| `modules/index/index.nf` | generates `_quarto.yml` and the home page, renders the website |
+| `containers/nf1.def` | installs Quarto {{< var quarto >}} into the image |
+
+## Anatomy of a module
+
+One folder = one module = one settings section. The folder name is the module's
+identity: settings section, output folder, page file name and website entry all
+use it.
+
+```
+modules/analysis1/
+  analysis1.yml                    default settings, `enabled`, `report:` block   (required)
+  analysis1.nf                     workflow ANALYSIS1                              (only if it computes)
+  analysis1.qmd                    page template                                   (only if it has a page)
+  resources/usr/bin/analysis1.R    the module's scripts, on PATH only for its processes
+```
+
+| Combination | Kind | Example |
+|---|---|---|
+| `.yml` + `.nf` + `.qmd` | compute module with a page | `analysis1` … `analysis4` |
+| `.yml` + `.nf` | compute module without a page | (any analytic with `report: {enabled: false}`) |
+| `.yml` + `.qmd` | page-only module | `input`, `parameters` |
+| `.yml` only | settings section of shared machinery | `report`, `index` (their `.nf` is included by `main.nf` directly) |
+
+### The example modules
+
+| Module | Shows | Input → output |
+|---|---|---|
+| `input` | page-only module; samples come from `params.yml` | — → page of input numbers |
+| `analysis1` | R script + shared R library `R/functions.R` | sample file `f1` → `f2 = f1 × multiplier` |
+| `analysis2` | two inputs joined on meta | `f1` + `f2` → `f3 = f1 + f2` |
+| `analysis3` | Python script; page with a Python chunk | `f2` → `f4 = f2²` |
+| `analysis4` | cohort step (all samples in one job), two processes, an outside tool (`sort`), a page bundle | all `f2` → `cohort.tsv`, `ranked.tsv`, `stats.json` |
+| `parameters` | page fed by the run's settings snapshot | snapshot → "Run parameters" page |
+
+## File reference
+
+### Entry and wiring
+
+| File | Content | Edit when |
+|---|---|---|
+| `main.nf` | `include` per module; `workflow { main: … publish: … onComplete: … }`; `output {}` block. The **ANALYTICS** block is the only part to edit. | adding/removing a module or changing how modules connect |
+| `nextflow.config` | see above; also `params.outdir` (default `<project>/results`), `params.container`, `params.bind`, `params.trace_report_suffix` (timestamp of the run) | changing profiles, executors, publish mode |
+| `utils/pipeline.nf` | `moduleFile`, `allSettings`, `cfg`, `deepMerge`, `unknownKeys`, `need`, `isOn`, `hasPage`, `pageIds`, `pageMeta`, `computeCfg`, `samplesOf`, `writeSnapshot`, `taskJson`, `isCompute`, `checkContainer` | never for a new analytic |
+
+### Shared code
+
+| File | Content | Rules |
+|---|---|---|
+| `R/functions.R` | R functions used by **several** modules or pages (`fun1`, `plot_numbers`, `plot_samples`) | staged into tasks as an input file, so changing it re-runs exactly the tasks that use it; may later become an R package in the image |
+| `R/README.md` | how shared R code reaches processes and pages | — |
+| `bin/` | scripts on `PATH` for **every** process | only cross-module helpers; module scripts go into the module |
+
+### Shared machinery modules
+
+| File | Content |
+|---|---|
+| `modules/report/report.nf` | process `REPORT`, label `report`: renders one page with `quarto render --to gfm --execute-params params.yml` and emits a fragment `page_<id>/` |
+| `modules/report/report.yml` | `color` (shared plot colour), `strict` |
+| `modules/index/index.nf` | process `INDEX`: builds `_quarto.yml` (sidebar per `report.group`, pages sorted by `report.order`, footer with version and run id) and `index.qmd`, then `quarto render` |
+| `modules/index/index.yml` | `title`, `theme` (any Bootswatch theme), `intro` |
+| `modules/parameters/*` | page showing the settings snapshot |
+| `modules/input/*` | `samples: []` (no default samples) and the input page |
+
+### Templates copied into the project
+
+| File | Content |
+|---|---|
+| `project/run.sh` | launcher: `--init`, `--test`, `--host`, `$PARAMS`, `$PROFILE`; starts Nextflow from `<project>/run/`. Works from the template folder *and* as a copy. |
+| `project/params.yml` | every section with comments; placeholder samples `data/A.txt`, `data/B.txt` |
+
+These are never edited in place: they are replaced when you update the template.
+(The folder is called `project/` and not `templates/`, because `templates/` is
+Nextflow's folder for process script templates.)
+
+### Test data
+
+| File | Content |
+|---|---|
+| `test_data/f1-1.txt`, `f1-2.txt` | one number each |
+| `test_data/params.yml` | `outdir: ${projectDir}/../results_test`, two samples, `report.strict: true`, title "nf1 test run" |
+
+Keep the test short; `project/params.yml` is the complete, documented one. Both must
+stay in sync with the module sections (a key removed from a module gives a warning).
+
+## What you edit, what you don't
+
+| You want to ... | Edit | Don't touch |
+|---|---|---|
+| run an analysis | `<project>/params.yml`, `<project>/data/` | anything in the clone |
+| add an analytic | new `modules/<name>/`, two lines in `main.nf`, sections in `project/params.yml` and `test_data/params.yml` | `report/`, `index/`, `utils/pipeline.nf`, the generic part of `main.nf` |
+| fix a script | `modules/<name>/resources/usr/bin/…` | the image (no rebuild needed) |
+| add a package | `containers/nf1.def` or `requirements.txt`, then release | — |
+| share code between modules | `R/functions.R` or `bin/` | — |

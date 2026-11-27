@@ -1,0 +1,7 @@
+# Version of nextflow-apptainer-template these pages describe (manifest.version in nextflow.config)
+version: "0.0.2"
+image: "nf1_v0.0.1.sif"
+repo: "https://github.com/nucbio/nextflow-apptainer-template"
+nextflow: "26.10.7"
+quarto: "1.11.9"
+r: "4.5.2"

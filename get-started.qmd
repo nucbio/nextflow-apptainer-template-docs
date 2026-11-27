@@ -1,0 +1,169 @@
+---
+title: "Get started"
+engine: markdown
+---
+
+## Requirements
+
+On the machine that **starts** the pipeline (laptop, workstation, HPC login node):
+
+| Software | Version | Why |
+|---|---|---|
+| Java | 17+ | runs Nextflow |
+| Nextflow | ≥ 25.10 (tested with {{< var nextflow >}}) | orchestration; runs on the host, never in the image |
+| Apptainer **or** Singularity | Apptainer 1.x | runs every task inside the image (recommended) |
+| git | any | gets the template, records the commit of each run |
+
+Building the image without root needs `--fakeroot`, i.e. entries for your user in
+`/etc/subuid` and `/etc/subgid` (ask your admin on an HPC system, or build on a
+workstation and copy the `.sif`).
+
+Without a container you can run everything with software from the host `PATH`
+(`./run.sh --host`): R 4.5 with jsonlite, knitr, rmarkdown, yaml, reticulate;
+Python 3 with matplotlib and numpy; Quarto ≥ 1.11. This is meant for development;
+results are only reproducible with the image.
+
+::: {.callout-tip}
+## On an HPC system
+Load the tools first, e.g. `module load Java Nextflow Apptainer`. `run.sh` stops with a
+clear message if Apptainer is missing from `PATH`.
+:::
+
+## Where to get it
+
+| What | Where |
+|---|---|
+| Source code | [{{< var repo >}}]({{< var repo >}}) |
+| Releases (tag `vX.Y.Z`, optionally with the `.sif` attached) | [{{< var repo >}}/releases]({{< var repo >}}/releases) |
+| Image recipe | `containers/nf1.def` in the repository |
+| This documentation | [nextflow-apptainer-template-docs](https://github.com/nucbio/nextflow-apptainer-template-docs) |
+
+The template is cloned **into** a project folder. The project folder holds your data,
+settings and results; the clone holds only code:
+
+```
+my-project/                      <- the project folder (you create it)
+  nextflow-apptainer-template/   <- the clone (pipeline code)
+```
+
+## Step 1: clone
+
+```bash
+mkdir my-project && cd my-project
+git clone https://github.com/nucbio/nextflow-apptainer-template.git
+# or a fixed release (recommended for real analyses):
+# git clone --branch vX.Y.Z https://github.com/nucbio/nextflow-apptainer-template.git
+```
+
+The clone may have any name; `run.sh` finds it as "the one subfolder that contains
+`main.nf`".
+
+## Step 2: get the image
+
+Build it from the recipe (needs Apptainer and internet access, takes a few minutes):
+
+```bash
+nextflow-apptainer-template/containers/build.sh                 # apptainer build --fakeroot
+nextflow-apptainer-template/containers/build.sh singularity     # with Singularity
+nextflow-apptainer-template/containers/build.sh apptainer --force   # rebuild over an existing image
+```
+
+The result is `nextflow-apptainer-template/containers/nf1_v<version>.sif`, the version
+being `manifest.version` in `nextflow.config`. The build ends with a self-test that
+renders a Quarto page with an R and a Python chunk (`nf1 image OK`).
+
+If a release has the image attached, you can download it instead and put it in
+`containers/`, or keep it anywhere and pass `--container /path/nf1_vX.Y.Z.sif`.
+
+::: {.callout-note}
+`params.container` in `nextflow.config` points at the image of the **last release**.
+On a development commit between releases, `build.sh` builds the image for the *new*
+version number, while the pipeline still uses the released one. See
+[Releases](releases.qmd).
+:::
+
+## Step 3: initialise the project folder
+
+```bash
+nextflow-apptainer-template/project/run.sh --init
+```
+
+```
+created  /…/my-project/run.sh
+created  /…/my-project/params.yml
+Next: put input files in /…/my-project/data/, list them in params.yml, then ./run.sh
+```
+
+`--init` copies `run.sh` and `params.yml` from `nextflow-apptainer-template/project/`
+and creates `data/`. It **never overwrites** existing files.
+
+## Step 4: the test run
+
+```bash
+./run.sh --test
+```
+
+This runs every module on the two tiny files in `nextflow-apptainer-template/test_data/`
+inside the image and writes to `results_test/` (never to `results/`). Report pages are
+*strict* here: a broken page fails the test.
+
+Open `results_test/report/index.html` in a browser. You will see:
+
+- a home page listing all pages, grouped in the sidebar (Inputs, Analyses, Cohort, Run);
+- one page per module with plots/tables;
+- the **Run parameters** page (final settings of the run) and the Nextflow
+  **Execution report**.
+
+::: {.callout-tip}
+Navigation works when opened from `file://`, but the site **search** needs a web
+server in Chromium-based browsers: `quarto preview results_test/report` or
+`python3 -m http.server -d results_test/report`.
+:::
+
+## Step 5: your own data
+
+1. Copy your input files into `data/` (or symlink them; see `--bind` in
+   [Configuration](configuration.qmd#top-level-options)).
+2. List them in `params.yml`:
+
+   ```yaml
+   input:
+     samples:
+       - id: "A"
+         file: data/A.txt
+         condition: control
+       - id: "B"
+         file: data/B.txt
+         condition: treated
+   ```
+
+3. Run:
+
+   ```bash
+   ./run.sh                # -> results/report/index.html
+   ./run.sh -resume        # after a change: reuse every task that is still valid
+   ```
+
+The project folder now looks like this:
+
+```
+my-project/
+  params.yml   run.sh   data/
+  nextflow-apptainer-template/
+  results/        data/<module>/, report/, pipeline_info/
+  results_test/   the same for the test run
+  run/            Nextflow work/ directory and logs (disposable)
+```
+
+## Common first-run problems
+
+| Message | Cause / fix |
+|---|---|
+| `run.sh: apptainer not found in PATH` | `module load Apptainer`, or run without image: `./run.sh --host` |
+| `Container image not found: …/nf1_vX.Y.Z.sif` | build it (`containers/build.sh`) or pass `--container /path/to/image.sif` |
+| `No params.yml in …` | run `--init` first, or `--test`, or `PARAMS=file.yml ./run.sh` |
+| `input.samples[0] (id 'A'): file not found` | paths in `params.yml` are relative to the **project folder** |
+| `module 'analysis1' is needed by another enabled module, but it is disabled` | enable it or disable the modules that use it |
+| `params file: unknown key(s) [analysis1.multipler]` (warning) | typo; valid keys are in `modules/<name>/<name>.yml` |
+| build fails with `fakeroot` errors | your user needs subuid/subgid entries, or build as root / on another machine |
+| a symlinked input is "not found" inside the container | the link points outside the mounted paths: `--bind /mnt/data` |

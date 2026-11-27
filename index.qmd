@@ -1,0 +1,74 @@
+---
+title: "nextflow-apptainer-template"
+subtitle: "A template for reproducible, scalable analytical projects: Nextflow + Apptainer + Quarto"
+engine: markdown
+---
+
+**nextflow-apptainer-template** (pipeline name **nf1**) is a starting point for data
+analysis projects. It gives every project the same three layers:
+
+| Layer | Tool | Responsibility | Where in the repo |
+|-------|------|----------------|-------------------|
+| **Orchestration** | [Nextflow](https://www.nextflow.io) (DSL2) | which step runs when, on which input, caching, resume, parallelism | `main.nf`, `nextflow.config`, `utils/`, `modules/*/*.nf` |
+| **Software** | [Apptainer](https://apptainer.org) (or Singularity) | one versioned image with R, Python, Quarto and all packages | `containers/` |
+| **Reporting** | [Quarto](https://quarto.org) | one page per analytic, assembled into a report website | `modules/*/*.qmd`, `modules/report/`, `modules/index/` |
+
+Analytic **modules** compute data files; each module may have a **Quarto page**; all
+pages are assembled into one **report website**. Adding an analytic means adding
+**one module folder and one line in `main.nf`** — the shared machinery never changes.
+
+```{mermaid}
+flowchart LR
+  P[params.yml<br/>data/] --> NF[Nextflow on the host<br/>main.nf]
+  NF -->|every task runs in| IMG[(Apptainer image<br/>nf1_vX.Y.Z.sif)]
+  IMG --> M[modules:<br/>analysis1..N]
+  M --> D[results/data/&lt;module&gt;/]
+  M --> R[REPORT: one Quarto page per module]
+  R --> I[INDEX: report website]
+  I --> W[results/report/index.html]
+```
+
+## Quick start
+
+```bash
+mkdir my-project && cd my-project
+git clone https://github.com/nucbio/nextflow-apptainer-template.git
+nextflow-apptainer-template/containers/build.sh    # build the image once (~10 min)
+nextflow-apptainer-template/project/run.sh --init  # creates ./run.sh, ./params.yml, data/
+./run.sh --test                                    # -> results_test/report/index.html
+```
+
+Then put your input files in `data/`, list them in `params.yml` and run `./run.sh`.
+Details: [Get started](get-started.qmd).
+
+## What you get
+
+- **Reproducible runs.** One version number ties together the git tag, the image file
+  and the image label. Every run writes a snapshot of its final settings,
+  the Nextflow and pipeline versions and the image; the snapshot can be run again as is.
+- **Pinned software.** R from a fixed Rocker base, R packages from a dated CRAN
+  snapshot, Python packages pinned with all dependencies, a fixed Quarto release.
+- **Code outside the image.** Scripts are mounted from the checkout, so a bug fix needs
+  no image rebuild — and Nextflow re-runs exactly the tasks whose script changed.
+- **One folder per analytic.** Settings, compute workflow, scripts and report page of
+  an analytic live together in `modules/<name>/`.
+- **Safe dependencies.** Modules declare what they need; a disabled dependency stops
+  the run *before* any task starts, with a clear message.
+- **A report that never breaks.** Pages are rendered in isolation; a failing page is
+  retried, then listed as "Not produced" — the data results stay complete.
+- **Scales with Nextflow.** Every sample is its own task; cohort steps collect all
+  samples; any Nextflow executor (local, SLURM, ...) can run the same code.
+
+## Where to go next
+
+| I want to ... | Page |
+|---|---|
+| install it and run the test | [Get started](get-started.qmd) |
+| analyse my own data / start my own pipeline | [New project](new-project.qmd) |
+| add an analysis step | [Add an analytic](add-analytic.qmd) |
+| change settings, samples, outputs | [Configuration](configuration.qmd) |
+| know what each file is for | [Structure](structure.qmd) |
+| understand how Nextflow and Apptainer cooperate | [How it works](how-it-works.qmd) |
+| add software to the image | [Container](container.qmd) |
+| version and release | [Releases](releases.qmd) |
+| understand *why* it is built this way | [Architecture](architecture.qmd) |

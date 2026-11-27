@@ -1,0 +1,162 @@
+---
+title: "Architecture"
+subtitle: "Design decisions for reproducibility and scalability"
+engine: markdown
+---
+
+The goal is a **stable architecture**: an analytical project grows by adding modules,
+while the machinery that runs, reports and publishes them stays unchanged. Each decision
+below is recorded with its reason and where it is implemented, so it can be kept — or
+deliberately changed. The same list, in short form, is in `CLAUDE.md` of the template.
+
+## Principles
+
+1. **Separate what changes at different speeds.** Orchestration (Nextflow, host), software
+   (image, rare releases), code (git, every day), settings (`params.yml`, every run),
+   data (project folder).
+2. **One place per fact.** One version number, one settings file per run, one folder per
+   module, one line per dependency.
+3. **Convention over registration.** A module folder *is* a settings section, an output
+   folder and a page; nothing has to be listed anywhere else.
+4. **Fail early and loudly for data; degrade gracefully for reports.**
+5. **Every run documents itself.**
+
+## Reproducibility
+
+### Software is pinned and versioned with the code
+
+| Decision | Why | Where |
+|---|---|---|
+| One Apptainer image for all tasks | one software environment to pin, test, archive and cite; no per-tool version mix | `containers/nf1.def` |
+| Base `rocker/r-ver:4.5.2` | fixed R and Ubuntu version | `nf1.def` `From:` |
+| R packages from a **dated** CRAN snapshot | same package versions on every rebuild | `R_SNAPSHOT` in `nf1.def` |
+| Python packages pinned **with all dependencies** | pip resolves nothing at build time | `requirements.txt` |
+| Quarto from a fixed release | same rendering on every build | `QUARTO_VERSION` |
+| Host packages cannot leak in | `PYTHONNOUSERSITE=1`, `R_LIBS_USER=/nonexistent`, home not mounted | `%environment` |
+| Self-test at build time | an image that cannot render an R+Python page is never produced | `%test` |
+| One version = tag = image name = image label | a tag identifies code and software together | `manifest.version`, `release.sh`, `build.sh` |
+| A failed image build restores the version and commits nothing | no tag without a working image | `release.sh` |
+| Patch commits keep the last *released* image | `main` always runs with a real image | `release.sh` |
+| No conda, no per-process images, no `versions.yml` | one environment is simpler to reason about and to archive | — |
+
+### Code is not baked into the image
+
+| Decision | Why | Where |
+|---|---|---|
+| Module scripts, `bin/`, `R/functions.R` come from the checkout | a code fix needs no rebuild; the image stays a pure software layer | `moduleBinaries`, staged inputs |
+| Scripts are part of the task hash | editing a script re-runs exactly the tasks that call it (verified) | Nextflow caching |
+| `process.container` set only inside container profiles | host and image runs hash differently; `-resume` never mixes them (verified) | `nextflow.config` |
+
+### Every run is documented and re-runnable
+
+| Decision | Why | Where |
+|---|---|---|
+| Settings snapshot per run (defaults + params + `run:` + `output:`) | the exact settings, Nextflow version, pipeline version and image of each result | `writeSnapshot()` |
+| The snapshot is a valid params file | re-run with `PARAMS=…snapshot.yml ./run.sh` | `allSettings()` accepts `run`/`output` |
+| The snapshot is a page of the website | readers of the report see the parameters | `modules/parameters/` |
+| Nextflow execution report, timeline, trace, DAG with the same timestamp | resources and provenance of every task | `nextflow.config` |
+| `results/data/index.json` | machine-readable catalogue: module, meta, files | `output {}` in `main.nf` |
+| Version and run id in the website footer | a printed/saved page still says where it came from | `index.nf` |
+
+::: {.callout-note}
+**Known gap.** The snapshot field `commit` is Nextflow's `workflow.commitId`, which is
+`local` when running a cloned checkout (as `run.sh` does). The version number identifies
+the code only if runs use a tagged release; uncommitted changes in the clone are not
+recorded. Running from release tags is therefore part of the reproducibility contract.
+:::
+
+### Settings are explicit and checked
+
+| Decision | Why | Where |
+|---|---|---|
+| Defaults live in the module (`<name>.yml`), runs override them | defaults and their documentation sit next to the code that uses them | `defaults()`, `cfg()` |
+| Deep merge | overriding one nested key keeps the others | `deepMerge()` |
+| Unknown sections/keys warn | typos (`multipler`) don't silently fall back to defaults | `unknownKeys()` |
+| `computeCfg()` drops `enabled`, `report` | page cosmetics never invalidate computed results | `utils/pipeline.nf` |
+| Parameters reach scripts as `task.json`, not pasted into code | types, quoting and nesting survive; the task directory records the inputs | `taskJson()` |
+| No silent fallback to test data | a forgotten `params.yml` cannot produce plausible-looking wrong results | `run.sh` |
+
+### Sample identity is explicit
+
+| Decision | Why | Where |
+|---|---|---|
+| Samples in YAML (`id`, `file`, extra keys); no CSV | typed, nestable, the same format as all settings | `input.samples` |
+| Validated once, before any task | missing files and duplicate ids fail in seconds, not hours | `samplesOf()` |
+| `meta` set once, never changed by modules | `join` on meta stays valid across the whole pipeline | module contract |
+| File names are never parsed | renaming inputs cannot change results; output names come from `meta.id` | module contract |
+| `join(failOnMismatch: true, failOnDuplicate: true)` | a missing or duplicated sample is an error, not a shorter table | `main.nf` |
+
+## Scalability
+
+### Compute
+
+| Decision | Why | Where |
+|---|---|---|
+| Nextflow orchestrates; every sample is its own task | parallel by default; the executor decides where tasks run | module processes |
+| Cohort steps collect all samples into one job, sorted | explicit and cache-stable aggregation | `analysis4` |
+| Nextflow runs from `<project>/run/` | `work/` can live on scratch and be deleted; code and results stay clean | `run.sh` |
+| `-resume` everywhere | changes re-run only what they affect | — |
+| One `REPORT` job per page | pages render in parallel; one slow page doesn't block others | `report.nf` |
+| Page bundles (`page` ≠ `data`) | big data aren't staged into report jobs | `analysis4` |
+| `workflow.output.mode` configurable | `copy` by default; `link` avoids a second copy for large data | `nextflow.config` |
+| Profiles combine (`PROFILE=apptainer,myhpc`) | an HPC executor profile can be added without touching modules | `run.sh` |
+
+**Path to a cluster.** No executor profile or resource labels are defined yet (a
+deliberate "not now"). The architecture is prepared for them: add a profile with
+`process.executor = 'slurm'` and `withLabel:` resource settings in `nextflow.config`, label
+the heavy processes, and run `PROFILE=apptainer,slurm ./run.sh`. Modules, image and
+reports stay unchanged.
+
+### Code base
+
+| Decision | Why | Where |
+|---|---|---|
+| One folder per module: settings, workflow, scripts, page | an analytic can be read, copied, reviewed and removed as a unit | `modules/<name>/` |
+| Modules are discovered from folders | no hand-kept list of modules or settings sections | `moduleNames()` |
+| Adding a module = folder + include + one ANALYTICS line | growth never touches shared code | `main.nf` |
+| Dependencies declared only by `need()` in one block | the dependency graph is readable in one place; disabled dependencies stop the run early | `need()` |
+| Process names `<NAME>_<STEP>`, everything else keyed by folder name | a module can grow internal steps without changing its interface | module contract |
+| Module scripts on `PATH` only for that module | no name clashes between modules | `moduleBinaries` |
+| Shared code promoted only when a second user appears | no premature shared library; one obvious place when needed | `R/functions.R`, `bin/` |
+| Modules know nothing about publishing | the results layout can change centrally | workflow outputs |
+
+### Reporting
+
+| Decision | Why | Where |
+|---|---|---|
+| Page contract `params: {files, samples, report, settings}` | `REPORT` never changes for a new page | every `.qmd` |
+| Pages have no `format:` block and no back-links | theme, navigation, search and footer come from one place | `index.nf` |
+| `REPORT` executes, `INDEX` only assembles | all analysis errors are isolated in one page's job | `report.nf`, `index.nf` |
+| Fragments are Markdown (gfm) + figures | the website is one consistent Quarto site | `report.nf` |
+| Sidebar from `report.group`, order from `report.order` | the site organises itself as modules are added | `index.nf` |
+| Missing pages listed as "Not produced" | never a broken link; the reader sees what is missing | `index.nf` |
+| `INDEX` input via `toSortedList` | always runs (also with zero pages); stable cache | `main.nf` |
+| Report pages retry twice, then are skipped; `strict` for tests | a cosmetic failure doesn't throw away hours of compute; tests still catch it | `nextflow.config` |
+| Compute errors always stop the run | data errors are never hidden | default error strategy |
+| Caches (`XDG_*`, `MPLCONFIGDIR`) in the task directory | the image is read-only and home is not mounted | `report.nf`, `index.nf` |
+
+Limitations: interactive widgets (plotly, DT) don't survive the Markdown fragments; such a
+page should become a standalone HTML linked from the site (not built yet). Site search
+needs the site to be served (not `file://` in Chromium browsers).
+
+## Layout decisions
+
+| Decision | Why |
+|---|---|
+| The pipeline is a **subfolder** of the project; data, settings and results are siblings | code is replaceable (update, checkout another tag) without touching the project |
+| Files meant for the project live in `project/` of the template and are *copied* | the project owns its copies; updates never overwrite them |
+| `project/`, not `templates/` | `templates/` is Nextflow's folder for process script templates |
+| `run.sh` works from the template and as a copy | one script, no drift between versions |
+| Test output goes to `results_test/` | test results can never be mistaken for real ones |
+| `test_data/params.yml` short, `project/params.yml` complete | the test stays fast; the template documents everything |
+
+## Deliberately not (yet)
+
+| Not done | Reason |
+|---|---|
+| resource labels, SLURM profile | not needed yet; addable without touching modules |
+| nf-test | not yet; the strict test run is the current safety net |
+| nf-core `modules/` + `subworkflows/` split | each analytic stays in a single folder |
+| conda, per-process containers | one image is simpler to pin, archive and cite |
+| CSV sample sheets | YAML is typed and consistent with all other settings |
+| Docker profile | the image is an Apptainer SIF (HPC-friendly, no daemon, no root) |

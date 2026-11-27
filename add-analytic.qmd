@@ -1,0 +1,389 @@
+---
+title: "Add an analytic"
+subtitle: "One folder, one include, one line"
+engine: markdown
+---
+
+An analytic is a **module**: a folder `modules/<name>/`. Adding one never touches the
+shared machinery (`REPORT`, `INDEX`, `utils/pipeline.nf`, the generic part of
+`main.nf`). Its settings section, page, website entry, parameters-page entry and
+`results/data/<name>/` folder all follow from the folder name.
+
+## The module contract
+
+| Part | Rule |
+|---|---|
+| folder | `modules/<name>/`, lowercase; the name is the module's identity everywhere |
+| `<name>.yml` | default settings; `enabled: true`; a `report:` block if it has a page |
+| `<name>.nf` | exports **workflow `<NAME>`** (upper case); its processes are named `<NAME>_<STEP>` |
+| inputs | channels `[meta, …]` (from `need(mods, '…')`) + `cfg` (compute settings) |
+| emits | `data`: `[meta, file | [files] | dir]` — used downstream and published; `page`: what the page reads (often `= data`) |
+| processes | write `task.json` with `${taskJson(meta, cfg)}`; call `<script> --params task.json --in … --out …` |
+| scripts | `resources/usr/bin/`, executable, named after the module |
+| output names | from `meta.id`, never parsed from input names |
+| meta | passed through unchanged (except cohort results: `[id: 'cohort']`) |
+| `<name>.qmd` | declares `params: {files, samples, report, settings}`; no `format:` block |
+
+## Worked example: `logtransform`
+
+A per-sample step in R: the log of each `analysis1` result, with a configurable base,
+plus a page.
+
+```
+modules/logtransform/
+  logtransform.yml
+  logtransform.nf
+  logtransform.qmd
+  resources/usr/bin/logtransform.R
+```
+
+### 1. Default settings: `logtransform.yml`
+
+```yaml
+# Defaults for LOGTRANSFORM and its page (override in section `logtransform:` of params.yml).
+base: 2                  # logarithm base
+enabled: true            # false = skip LOGTRANSFORM
+report:
+  enabled: true
+  title: "Log of f2"
+  group: "Analyses"
+  order: 45              # between analysis3 (40) and analysis4 (50)
+  description: "log_base of the analysis1 result (f5-*)."
+```
+
+Every key a user may set must be here — it is both the default and the documentation;
+keys missing here produce an "unknown key" warning when set in `params.yml`.
+
+### 2. Workflow: `logtransform.nf`
+
+```groovy
+// ---------------------------------------------------------------------------
+// LOGTRANSFORM: log_base(f2) for each sample (R).
+// Script: resources/usr/bin/logtransform.R, reads task.json.
+// ---------------------------------------------------------------------------
+include { taskJson } from '../../utils/pipeline'
+
+process LOGTRANSFORM_RUN {
+
+    input:
+    tuple val(meta), path(f2)       // [[id: '1', ...], f2-1.txt]
+    val cfg                         // [base: 2]
+
+    output:
+    tuple val(meta), path("f5-${meta.id}.txt"), emit: data
+
+    script:
+    """
+    ${taskJson(meta, cfg)}
+    logtransform.R --params task.json --in ${f2} --out f5-${meta.id}.txt
+    """
+}
+
+workflow LOGTRANSFORM {
+    take:
+    samples   // [meta, f2]
+    cfg
+
+    main:
+    LOGTRANSFORM_RUN(samples, cfg)
+
+    emit:
+    data = LOGTRANSFORM_RUN.out.data
+    page = LOGTRANSFORM_RUN.out.data
+}
+```
+
+### 3. Script: `resources/usr/bin/logtransform.R`
+
+```r
+#!/usr/bin/env Rscript
+# logtransform.R --params task.json --in <file> --out <file>
+a    <- commandArgs(trailingOnly = TRUE)
+args <- setNames(as.list(a[c(FALSE, TRUE)]), sub("^--", "", a[c(TRUE, FALSE)]))
+p    <- jsonlite::read_json(args$params)          # list(meta = ..., cfg = list(base = 2))
+
+x <- as.numeric(readLines(args[["in"]]))
+writeLines(format(log(x, base = p$cfg$base)), args$out)
+```
+
+```bash
+chmod +x modules/logtransform/resources/usr/bin/logtransform.R
+```
+
+The same in Python (`logtransform.py`):
+
+```python
+#!/usr/bin/env python3
+import argparse, json, math
+ap = argparse.ArgumentParser()
+ap.add_argument("--params", required=True)
+ap.add_argument("--in", dest="infile", required=True)
+ap.add_argument("--out", required=True)
+args = ap.parse_args()
+task = json.load(open(args.params))               # {"meta": {...}, "cfg": {"base": 2}}
+x = float(open(args.infile).read())
+open(args.out, "w").write(f"{math.log(x, task['cfg']['base']):g}\n")
+```
+
+The script runs in the task directory: inputs are there (as symlinks), outputs must be
+written there. Test it by hand before wiring:
+
+```bash
+cd $(mktemp -d)
+echo '{"meta":{"id":"1"},"cfg":{"base":2}}' > task.json && echo 8 > in.txt
+apptainer exec /path/nf1_vX.Y.Z.sif \
+  /path/modules/logtransform/resources/usr/bin/logtransform.R --params task.json --in in.txt --out out.txt
+cat out.txt     # 3
+```
+
+### 4. Page: `logtransform.qmd`
+
+````markdown
+---
+params:            # page contract, filled by REPORT
+  files: null       # file names of the page channel, staged next to the page
+  samples: null     # one record per sample: meta (id, condition, ...) + files
+  report: null      # shared page settings (color, ...)
+  settings: null    # settings of this module
+---
+
+Logarithm (base **`r params$settings$base`**) of the analysis1 results, one bar per sample.
+
+```{r}
+#| echo: false
+source("functions.R")
+plot_samples(params$samples, params$report$color)
+```
+
+```{r}
+#| echo: false
+knitr::kable(data.frame(
+  sample    = params$samples$id,
+  condition = params$samples$condition,
+  value     = vapply(params$samples$files, function(f) as.numeric(readLines(f[[1]])), 0)))
+```
+````
+
+What a page receives:
+
+| Param | Content |
+|---|---|
+| `params$files` | names of all files of the page channel, staged next to the page |
+| `params$samples` | data frame: one row per item of the page channel, meta columns (`id`, `condition`, …) + list column `files` |
+| `params$report` | section `report` (e.g. `color`) |
+| `params$settings` | the whole section of this module (including `report:`) |
+
+`functions.R` (the shared R library) is staged next to every page. No `format:` block,
+no back-links: theme, navigation, search and footer come from the website.
+
+### 5. Wire it in `main.nf`
+
+Two edits, both above the "everything below is generic" line:
+
+```groovy
+// ===== Modules: one include per module ======
+include { LOGTRANSFORM  } from './modules/logtransform/logtransform'
+```
+
+```groovy
+    // ===== ANALYTICS =====
+    if( isOn(settings.logtransform) )
+        mods.logtransform = LOGTRANSFORM(need(mods, 'analysis1'), computeCfg(settings.logtransform))
+```
+
+`need(mods, 'analysis1')` is the **only** place where the dependency is declared. If
+someone disables `analysis1`, the run stops before any task with a message naming it.
+The order of the `if` blocks must follow the dependencies (a module can only `need` one
+defined above it).
+
+### 6. Document the settings
+
+Add the section to `project/params.yml` (the documented template) and, if the test should
+set something, to `test_data/params.yml`:
+
+```yaml
+logtransform:
+  base: 2                        # logarithm base
+  # enabled: false               # skip LOGTRANSFORM
+  # report: {enabled: false}     # keep the data, skip its page
+```
+
+### 7. Test
+
+```bash
+./run.sh --test -resume
+ls results_test/data/logtransform/          # f5-1.txt  f5-2.txt
+xdg-open results_test/report/index.html     # "Log of f2" under Analyses
+```
+
+Then check `./run.sh --test --host -resume` if you also develop on the host.
+
+### 8. Commit / release
+
+A new module is code only — commit it, no image rebuild, unless it needs a new package:
+
+```bash
+./release.sh -m "logtransform module" --minor
+```
+
+## Variants
+
+### Two inputs of the same sample (like `analysis2`)
+
+Join in `main.nf` on `meta`, never on file names:
+
+```groovy
+if( isOn(settings.ratio) )
+    mods.ratio = RATIO(
+        need(mods, 'analysis1').join(need(mods, 'analysis3'), failOnMismatch: true, failOnDuplicate: true),
+        computeCfg(settings.ratio))
+```
+
+The process takes `tuple val(meta), path(a), path(b)`. `failOnMismatch`/`failOnDuplicate`
+turn a missing or duplicated sample into an error instead of a silently shorter result.
+
+### A cohort step over all samples (like `analysis4`)
+
+Collect inside the module workflow, sorted so the task hash is stable:
+
+```groovy
+workflow COHORTSTAT {
+    take: samples; cfg
+    main:
+    cohort = samples
+        .toSortedList { a, b -> a[0].id <=> b[0].id }
+        .map { list -> [[id: 'cohort'], list.collect { it[0] }, list.collect { it[1] }] }
+    COHORTSTAT_RUN(cohort, cfg)
+    emit:
+    data = COHORTSTAT_RUN.out.data
+    page = COHORTSTAT_RUN.out.data
+}
+```
+
+```groovy
+process COHORTSTAT_RUN {
+    input:
+    tuple val(meta), val(metas), path(files, arity: '1..*', stageAs: 'in/*')
+    val cfg
+    ...
+    script:
+    def samples = [metas, files].transpose().collect { m, f -> m + [file: f.toString()] }
+    """
+    ${taskJson(meta, cfg, [samples: samples])}
+    cohortstat.py --params task.json --out table.tsv
+    """
+}
+```
+
+`task.json` then holds `samples: [{id, condition, file}, …]`, so the script knows the meta
+of every file. `stageAs: 'in/*'` avoids name clashes between samples.
+
+### Several steps in one module
+
+Keep them in one folder, as processes `<NAME>_<STEP>` chained inside the workflow
+(`ANALYSIS4_TABLE` → `ANALYSIS4_RANK`). Only the module workflow is visible in `main.nf`;
+settings, outputs and the page are keyed by the folder name.
+
+### An outside tool without JSON support
+
+Pass its few options as flags built in Groovy (`ANALYSIS4_RANK`):
+
+```groovy
+script:
+def order = cfg.descending ? '-r' : ''
+"""
+sort -k3,3g ${order} ${table} > ranked.tsv
+"""
+```
+
+### Big outputs: a page bundle
+
+When `data` is large (BAMs, matrices), let `page` emit only a small summary the page
+needs, so `REPORT` stages little and re-runs cheaply:
+
+```groovy
+emit:
+data = all.map { meta, table, stats, ranked -> [meta, [table, ranked, stats]] }
+page = all.map { meta, _table, stats, ranked -> [meta, [ranked, stats]] }
+```
+
+### No page
+
+Leave out `<name>.qmd` and set `report: {enabled: false}` (or drop the `report:` block)
+in `<name>.yml`. If `report` is enabled but the `.qmd` is missing, the run warns.
+
+### A page-only module
+
+A page that only *shows* results of other modules (e.g. a comparison of `analysis1`
+and `analysis3`) needs `<name>.yml` + `<name>.qmd` and no `.nf`. Give it a channel in
+the ANALYTICS block:
+
+```groovy
+if( isOn(settings.compare) ) {
+    def ch = need(mods, 'analysis1').join(need(mods, 'analysis3'), failOnMismatch: true)
+                 .map { meta, a, b -> [meta, [a, b]] }
+    mods.compare = [data: ch, page: ch]
+}
+```
+
+Page-only modules are not published to `results/data/` (only modules with a `.nf` are).
+
+### A page in Python
+
+Pages may use `{python}` chunks through reticulate; see `analysis3.qmd`. Params arrive as
+`r.params`, `samples` as a DataFrame or a dict of columns:
+
+````markdown
+```{r}
+#| include: false
+Sys.setenv(RETICULATE_PYTHON = Sys.which("python3"))
+library(reticulate)
+```
+
+```{python}
+#| echo: false
+import matplotlib.pyplot as plt
+samples = r.params["samples"]
+...
+plt.show()
+```
+````
+
+### Helper functions
+
+| Used by | Put it in |
+|---|---|
+| one script | the script itself |
+| one module, growing | `resources/usr/bin/<name>_functions.R`, sourced from the script's folder |
+| one page | a chunk of the `.qmd` |
+| two or more modules/pages | `R/functions.R` (or `bin/` for scripts) |
+
+```r
+# sourcing a module-local helper file from the script's own folder
+here <- dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)))
+source(file.path(here, "logtransform_functions.R"))
+```
+
+Editing any file in `resources/usr/bin/` re-runs that module's tasks. To pass
+`R/functions.R` to a process, stage it as an input (`path functions`, see `analysis1`),
+so changing it re-runs exactly the tasks that use it.
+
+### New software
+
+If the script needs a package that is not in the image, add it to the image
+([Container](container.qmd)), test with `--host` meanwhile if it is installed locally, and
+make a `--release`.
+
+## Don'ts
+
+| Don't | Because |
+|---|---|
+| edit `REPORT`, `INDEX`, `utils/pipeline.nf` or the generic part of `main.nf` for one analytic | the machinery must stay stable for all modules |
+| parse sample ids from file names | ids, conditions etc. are in `meta` |
+| modify `meta` in a module | `join` on meta downstream would break |
+| paste settings into the script (`--multiplier ${cfg.multiplier}`) | use `task.json`; flags only for outside tools |
+| use `publishDir` | publishing is central (workflow outputs) |
+| put the analytic's script into `bin/` | `bin/` is for cross-module helpers; module scripts belong to the module |
+| name a script `run.R` | host `PATH` comes first; generic names can resolve to the wrong file |
+| add a `format:` block to a page | the website provides theme and layout |
+| install packages at runtime in a script | breaks reproducibility; put them in the image |
